@@ -46,6 +46,14 @@ service cloud.firestore {
           && request.resource.data.seasonXp is int && request.resource.data.weekUps is int;
         allow delete: if isStaff() || (signedIn() && request.auth.uid == memberId);
       }
+      match /requests/{uid} {
+        allow read: if isStaff() || (signedIn() && request.auth.uid == uid);
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && (uid in get(/databases/$(database)/documents/courses/$(courseId)).data.removed)
+          && request.resource.data.keys().hasOnly(['dog', 'at'])
+          && request.resource.data.dog is string && request.resource.data.dog.size() <= 30;
+        allow delete: if isStaff() || (signedIn() && request.auth.uid == uid);
+      }
     }
     match /moves/{uid} {
       allow read, delete: if signedIn() && request.auth.uid == uid;

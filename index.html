@@ -190,6 +190,7 @@ details.ex .ex-img{border-radius:12px;margin-bottom:4px}
   max-width:calc(100% - 32px);text-align:center;animation:fade .2s}
 .empty{text-align:center;padding:40px 10px;color:var(--muted)}
 .tabs button{font-size:10.5px}
+.pend{background:var(--gold-l,#FDF2E1);border-radius:12px;padding:12px;font-size:14px;line-height:1.45;text-align:left}
 .gate{max-width:440px;margin:0 auto;padding:36px 20px 40px;text-align:center;line-height:1.45}
 .gate-logo{width:76px;height:76px;border-radius:20px}
 .gate h1{font-size:26px;margin:14px 0 6px}
@@ -318,7 +319,7 @@ const LEVELS = ['Welpe', 'Schnüffelnase', 'Lehrling', 'Geduldsprobe', 'Wartekü
 const WS = ['log', 'sessions', 'ex', 'xp', 'ups'];
 function defaults() {
   return { dog: '', settings: { onboarded: false, weekGoal: 4, monthGoal: 15 },
-           active: null, cs: {}, left: {}, uid: '', staff: false };
+           active: null, cs: {}, left: {}, pend: {}, uid: '', staff: false };
 }
 function blankCourse(c) {
   return { courseId: c.id, courseName: c.name, code: c.code, season: c.season || 1, seasonBase: 0,
@@ -328,7 +329,7 @@ const NOCOURSE = () => ({ courseId: null, courseName: '', code: '', season: 1, s
 function normalize(raw) {
   const s = Object.assign(defaults(), raw || {});
   s.settings = Object.assign(defaults().settings, s.settings || {});
-  s.cs = s.cs || {}; s.left = s.left || {};
+  s.cs = s.cs || {}; s.left = s.left || {}; s.pend = s.pend || {};
   // Übernahme aus der Pilot-Version mit nur einem Kurs
   if (raw && raw.cloud && raw.cloud.courseId && !Object.keys(s.cs).length) {
     const c = raw.cloud;
@@ -729,6 +730,7 @@ function viewSettings() {
       <div class="field"><label for="mgSet">Monatsziel</label><select class="input" id="mgSet">${[4, 8, 10, 12, 15, 20, 25].map(n => opt(n, S.settings.monthGoal, () => 'Tage')).join('')}</select></div>
     </div>
     <h2>Meine Kurse</h2>
+    ${pendingHTML()}
     ${myCourses().length ? `<div class="card" style="padding:6px 14px">${myCourses().map(c => `<div class="focus-item"><span>${esc(c.courseName)}${c.courseId === S.active ? ' <small class="muted">· aktiv</small>' : ''}</span>
       <button class="link small" data-act="leave" data-id="${esc(c.courseId)}" style="color:var(--muted)">Verlassen</button></div>`).join('')}</div>` : '<p class="muted small" style="margin-top:0">Du bist noch in keinem Kurs.</p>'}
     <button class="btn ghost inline" data-act="join-open">+ Kurs beitreten</button>
@@ -994,7 +996,7 @@ async function joinCourse(code) {
   const c = await Cloud.findCourse(code);
   if (!c) throw new Error('Kein Kurs mit diesem Code gefunden.');
   const uid = await Cloud.uid();
-  if ((c.removed || []).includes(uid)) throw new Error('Du kannst diesem Kurs nicht mehr beitreten.');
+  if ((c.removed || []).includes(uid)) { setTimeout(() => showRejoin(c), 60); return 'removed'; }
   S.uid = uid;
   if (S.cs[c.id]) { switchCourse(c.id); toast(`Du bist bereits im Kurs «${c.name}»`); return; }
   detach();
@@ -1004,6 +1006,41 @@ async function joinCourse(code) {
   course = c;
   await syncExercises(true); await syncMember(); await loadMembers(true);
   toast(`Willkommen im Kurs «${c.name}»`);
+}
+// Wiederaufnahme nach dem Entfernen: Anfrage an die Trainerin
+let rejoinCourse = null;
+function showRejoin(c) {
+  rejoinCourse = c;
+  const sent = !!S.pend[c.id];
+  showModal(`<div style="text-align:left"><p class="muted small" style="margin:0">Kurs beitreten</p><h3 style="margin:4px 0 10px">${esc(c.name)}</h3>
+    ${sent ? `<div class="pend">⏳ <b>Anfrage gesendet</b><br>Wartet auf Freigabe durch die Trainerin. Sobald sie zustimmt, ist ${esc(dogName() || 'dein Hund')} beim nächsten Öffnen der App wieder im Kurs – mit dem bisherigen Training.</div>
+      <button class="btn" data-act="close" style="margin-top:14px">OK</button>`
+    : `<p style="margin:0 0 14px">${esc(dogName() || 'Dein Hund')} wurde aus diesem Kurs entfernt. Du kannst die Trainerin bitten, ${esc(dogName()) ? 'ihn' : 'deinen Hund'} wieder aufzunehmen.</p>
+      <button class="btn" data-act="rejoin-send">Anfrage senden</button>
+      <button class="link" data-act="close" style="margin-top:8px">Abbrechen</button>`}</div>`);
+}
+function pendingHTML() {
+  const p = Object.entries(S.pend || {});
+  return p.length ? p.map(([, v]) => `<div class="pend" style="margin-bottom:12px">⏳ <b>${esc(v.name)}</b>: Anfrage zur Wiederaufnahme gesendet – wartet auf Freigabe durch die Trainerin.</div>`).join('') : '';
+}
+// Beim Start: angenommene Anfragen beitreten, abgelehnte melden
+async function checkPending() {
+  const ids = Object.keys(S.pend || {});
+  if (!Cloud.configured || !ids.length) return;
+  const uid = await Cloud.uid();
+  for (const cid of ids) {
+    const p = S.pend[cid], c = await Cloud.course(cid);
+    if (!c) { delete S.pend[cid]; continue; }
+    if (!(c.removed || []).includes(uid)) {
+      delete S.pend[cid]; save();
+      await joinCourse(c.code);
+      toast(`Die Trainerin hat dich wieder in den Kurs «${c.name}» aufgenommen`);
+    } else if (!(await Cloud.myRequest(cid))) {
+      delete S.pend[cid];
+      toast(`Deine Anfrage für «${p.name}» wurde nicht angenommen`);
+    }
+  }
+  save();
 }
 // Kurs auf diesem Handy entfernen; das Training bleibt aufbewahrt (falls man wieder beitritt)
 function leaveLocal(msg, id = S.active) {
@@ -1076,7 +1113,7 @@ function joinFields(withDog) {
 function joinCardHTML() {
   if (!Cloud.configured) return `<div class="empty">Die Kursfunktionen sind noch nicht eingerichtet.</div>`;
   return `<div class="card">
-    <h3 style="margin:0 0 6px">Kurs beitreten</h3>
+    ${pendingHTML()}<h3 style="margin:0 0 6px">Kurs beitreten</h3>
     <p class="muted small" style="margin:0 0 12px">Den Kurscode bekommst du von deiner Trainerin.</p>
     ${joinFields(!dogName())}
     <button class="btn" data-act="join">Beitreten</button>
@@ -1135,6 +1172,8 @@ async function loadAdminData() {
     adm.courses = c.sort((x, y) => String(x.name).localeCompare(String(y.name)));
     if (!adm.exCourse || !adm.courses.some(x => x.id === adm.exCourse)) adm.exCourse = (adm.courses[0] || {}).id || null;
     if (isMasterNow()) adm.codes = (await Cloud.trainerCodes()).sort((x, y) => (x.created || 0) - (y.created || 0));
+    adm.req = {};
+    await Promise.all(adm.courses.map(async x => { try { adm.req[x.id] = await Cloud.requests(x.id); } catch (e) { adm.req[x.id] = []; } }));
   } catch (e) { toast(errMsg(e)); }
 }
 const joinLink = code => location.origin + location.pathname.replace(/index\.html$/, '') + '?kurs=' + encodeURIComponent(code);
@@ -1190,6 +1229,8 @@ function viewAdmin() {
         <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
           <div><b style="font-size:17px">${esc(c.name)}</b><div class="muted small">Kurscode für Teilnehmer</div><div class="code">${esc(c.code)}</div></div>
           <div class="qr" data-act="qr-big" data-code="${esc(c.code)}" data-name="${esc(c.name)}" title="Antippen zum Vergrössern">${Cloud.qrSvg(joinLink(c.code), 3)}</div></div>
+        ${((adm.req || {})[c.id] || []).length ? `<div class="pend" style="margin:10px 0"><b>🔔 Anfrage zur Wiederaufnahme</b>${adm.req[c.id].map(r => `<div class="focus-item" style="border:0;padding:8px 0 0"><span><b>${esc(r.dog)}</b><br><small class="muted">wurde aus diesem Kurs entfernt</small></span>
+          <span style="white-space:nowrap"><button class="btn inline" data-act="req-accept" data-cid="${c.id}" data-id="${esc(r.id)}" data-dog="${esc(r.dog)}">Annehmen</button> <button class="btn danger inline" data-act="req-reject" data-cid="${c.id}" data-id="${esc(r.id)}" data-dog="${esc(r.dog)}">Ablehnen</button></span></div>`).join('')}</div>` : ''}
         <p class="small muted" style="word-break:break-all;margin:8px 0">${esc(joinLink(c.code))}</p>
         <div class="row" style="flex-wrap:wrap">
           <button class="btn inline" data-act="course-view" data-id="${c.id}">Übersicht</button>
@@ -1335,7 +1376,7 @@ async function importStart(btn) {
 // ---------- Klicks der neuen Bereiche ----------
 const CLOUD_ACTS = new Set(['ex-import', 'join', 'leave', 'refresh', 'admin', 'admin-back', 'admin-return', 'redeem', 'drop-role', 'tcode-new', 'tcode-save', 'tcode-toggle',
   'ex-new', 'ex-edit', 'ex-save', 'ex-del', 'ex-move', 'ex-assign', 'img-pick', 'img-remove', 'course-new', 'course-rename', 'course-view', 'course-members',
-  'member-remove', 'member-move', 'move-save', 'ranking-reset']);
+  'member-remove', 'member-move', 'move-save', 'ranking-reset', 'rejoin-send', 'req-accept', 'req-reject']);
 async function handleCloudAct(act, ab, ev) {
   const id = ab.dataset.id;
   switch (act) {
@@ -1424,8 +1465,22 @@ async function handleCloudAct(act, ab, ev) {
       if (adm.openCourse === id) { adm.openCourse = null; render(); return true; }
       await busy(ab, async () => { adm.courseMembers[id] = (await Cloud.members(id)).sort((a, b) => String(a.dog).localeCompare(String(b.dog))); adm.openCourse = id; render(); });
       return true;
+    case 'rejoin-send': {
+      const c = rejoinCourse; if (!c) return true;
+      await busy(ab, async () => { await Cloud.requestRejoin(c.id, dogName() || S.dog || 'Hund'); S.pend[c.id] = { name: c.name, code: c.code }; save(); showRejoin(c); render(); });
+      return true;
+    }
+    case 'req-accept': case 'req-reject': {
+      const cid = ab.dataset.cid;
+      await busy(ab, async () => {
+        if (act === 'req-accept') await Cloud.acceptRequest(cid, id); else await Cloud.rejectRequest(cid, id);
+        adm.req[cid] = (adm.req[cid] || []).filter(r => r.id !== id); render();
+        toast(act === 'req-accept' ? `${ab.dataset.dog} wieder aufgenommen` : 'Anfrage abgelehnt');
+      });
+      return true;
+    }
     case 'member-remove':
-      if (confirm('Diesen Teilnehmer aus dem Kurs entfernen? Er kann diesem Kurs danach nicht mehr beitreten.')) {
+      if (confirm('Diesen Teilnehmer aus dem Kurs entfernen? Er kann danach nur mit deiner Freigabe wieder beitreten.')) {
         await busy(ab, async () => { await Cloud.removeMember(ab.dataset.cid, id); adm.courseMembers[ab.dataset.cid] = (adm.courseMembers[ab.dataset.cid] || []).filter(m => m.id !== id); render(); });
       }
       return true;
@@ -1456,6 +1511,7 @@ function startSync() {
   if (syncRun) return syncRun;
   syncRun = (async () => {
     try { await processMove(); } catch (e) { console.warn('Verschieben', e); }
+    try { await checkPending(); } catch (e) { console.warn('Anfrage', e); }
     await syncExercises();
     if (S.cloud.courseId) await syncMember();
   })().finally(() => { syncRun = null; if (!T) render(); });
